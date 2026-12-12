@@ -46,7 +46,7 @@ def live_weather_forecast() -> pd.DataFrame:
             lat, lon = station_position(param, station)
             params = {"latitude": lat, "longitude": lon, "hourly": om_var, "wind_speed_unit": "ms",
                       "timezone": TZ, "forecast_days": 4}
-            r = session.get(LIVE_URL, params=params, timeout=60)
+            r = session.get(LIVE_URL, params=params, timeout=120)
             r.raise_for_status()
             hourly = r.json()["hourly"]
             t = pd.to_datetime(hourly["time"])

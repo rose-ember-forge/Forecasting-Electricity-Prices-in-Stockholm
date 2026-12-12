@@ -2,9 +2,15 @@ name: daily forecast
 
 # Every morning before the noon auction: refresh the data, retrain, forecast the next
 # day and score earlier forecasts. Only the files in forecasts/ are committed.
+#
+# GitHub often starts scheduled runs hours late, so there are three start times.
+# The first run that succeeds each day makes the forecast; later runs that day stop
+# straight away.
 on:
   schedule:
-    - cron: "30 7 * * *"  # 08:30 in winter, 09:30 in summer (Swedish time)
+    - cron: "7 3 * * *"   # 04:07 in winter, 05:07 in summer (Swedish time)
+    - cron: "37 5 * * *"
+    - cron: "17 8 * * *"
   workflow_dispatch:
 
 permissions:
@@ -13,25 +19,44 @@ permissions:
 jobs:
   forecast:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Check whether today's forecast is already made
+        id: done
+        run: |
+          made=$(tail -n 1 forecasts/latest.csv | awk -F, '{print substr($NF,1,10)}')
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$made" = "$(date -u +%F)" ]; then
+            echo "Forecast already made today ($made); nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v5
+        if: steps.done.outputs.skip != 'true'
         with:
           python-version: "3.12"
           cache: pip
       - uses: actions/cache@v4
+        if: steps.done.outputs.skip != 'true'
         with:
-          path: data/raw/prices
-          key: prices-${{ github.run_id }}
-          restore-keys: prices-
-      - run: pip install -r requirements.txt
-      - run: python -m se3forecast.forecast
+          path: |
+            data/raw/prices
+            data/raw/weather_forecasts.parquet
+          key: raw-${{ github.run_id }}
+          restore-keys: |
+            raw-
+            prices-
+      - if: steps.done.outputs.skip != 'true'
+        run: pip install -r requirements.txt
+      - if: steps.done.outputs.skip != 'true'
+        run: python -m se3forecast.forecast
         env:
           PYTHONPATH: src
       - name: Commit the forecast
+        if: steps.done.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add forecasts/
           git diff --cached --quiet || git commit -m "Forecast for $(tail -n 1 forecasts/latest.csv | cut -d, -f1)"
+          git pull --rebase
           git push

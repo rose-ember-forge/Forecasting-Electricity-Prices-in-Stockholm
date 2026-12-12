@@ -22,6 +22,8 @@ from datetime import date, timedelta
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from . import AREAS, RAW
 
@@ -44,8 +46,15 @@ WIND_STATIONS = {
     134110: "Östersund",
 }
 
+# Open-Meteo and SMHI are sometimes slow or rate-limit shared CI machines, so every
+# request through this session retries timeouts, dropped connections, 429 and 5xx
+# answers with a growing wait (5, 10, 20, 40 s).
 session = requests.Session()
 session.headers["User-Agent"] = "se3-price-forecast (portfolio project)"
+_retry = Retry(total=5, connect=5, read=5, status=5, backoff_factor=5,
+               status_forcelist=(429, 500, 502, 503, 504), allowed_methods=("GET",),
+               respect_retry_after_header=True)
+session.mount("https://", HTTPAdapter(max_retries=_retry))
 
 
 def _get(url: str, retries: int = 4) -> requests.Response | None:
@@ -141,6 +150,7 @@ def fetch_weather() -> pd.DataFrame:
 
 FORECAST_ARCHIVE_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
 FORECAST_ARCHIVE_START = date(2024, 1, 1)  # archived forecasts are complete from about February 2024
+ARCHIVE_REFRESH_DAYS = 10  # re-download this many recent days on each run
 
 
 def station_position(param: int, station: int) -> tuple[float, float]:
@@ -149,45 +159,68 @@ def station_position(param: int, station: int) -> tuple[float, float]:
     return pos["latitude"], pos["longitude"]
 
 
+def _archive_series(param: int, station: int, variable: str, name: str, start: date, until: date) -> pd.DataFrame:
+    lat, lon = station_position(param, station)
+    om_var = "temperature_2m" if variable == "temperature" else "wind_speed_10m"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "hourly": f"{om_var}_previous_day1,{om_var}_previous_day2",
+        "start_date": f"{start}",
+        "end_date": f"{until}",
+        "wind_speed_unit": "ms",
+        "timezone": "GMT",
+    }
+    r = session.get(FORECAST_ARCHIVE_URL, params=params, timeout=120)
+    r.raise_for_status()
+    hourly = r.json()["hourly"]
+    df = pd.DataFrame(
+        {
+            "time_utc": pd.to_datetime(hourly["time"], utc=True),
+            "lead_1d": hourly[f"{om_var}_previous_day1"],
+            "lead_2d": hourly[f"{om_var}_previous_day2"],
+        }
+    )
+    df["variable"], df["station"], df["station_name"] = variable, station, name
+    return df
+
+
 def fetch_weather_forecasts(until: date | None = None) -> pd.DataFrame:
     """Archived weather forecasts at the same stations, as they looked one and two days ahead.
 
     Open-Meteo's previous-runs API keeps what its forecast said 24 h (``previous_day1``) and
     48 h (``previous_day2``) before each hour. The backtest uses these instead of the observed
     weather, so the model only sees weather information it could have had at bidding time.
+
+    The full history is large, so once ``weather_forecasts.parquet`` exists only the last
+    ``ARCHIVE_REFRESH_DAYS`` are downloaded again and merged in. If a station cannot be
+    downloaded, its cached series is kept and a warning is printed instead of failing.
     """
     until = until or date.today() + timedelta(days=1)
+    path = RAW / "weather_forecasts.parquet"
+    cached = pd.read_parquet(path) if path.exists() else pd.DataFrame()
     stations = [(1, s, "temperature", n) for s, n in TEMPERATURE_STATIONS.items()]
     stations += [(4, s, "wind_speed", n) for s, n in WIND_STATIONS.items()]
     frames = []
     for param, station, variable, name in stations:
-        lat, lon = station_position(param, station)
-        om_var = "temperature_2m" if variable == "temperature" else "wind_speed_10m"
-        params = {
-            "latitude": lat,
-            "longitude": lon,
-            "hourly": f"{om_var}_previous_day1,{om_var}_previous_day2",
-            "start_date": f"{FORECAST_ARCHIVE_START}",
-            "end_date": f"{until}",
-            "wind_speed_unit": "ms",
-            "timezone": "GMT",
-        }
-        r = session.get(FORECAST_ARCHIVE_URL, params=params, timeout=60)
-        r.raise_for_status()
-        hourly = r.json()["hourly"]
-        df = pd.DataFrame(
-            {
-                "time_utc": pd.to_datetime(hourly["time"], utc=True),
-                "lead_1d": hourly[f"{om_var}_previous_day1"],
-                "lead_2d": hourly[f"{om_var}_previous_day2"],
-            }
-        )
-        df["variable"], df["station"], df["station_name"] = variable, station, name
+        old = cached[(cached["variable"] == variable) & (cached["station"] == station)] if len(cached) else cached
+        start = FORECAST_ARCHIVE_START
+        if len(old):
+            start = max(start, old["time_utc"].max().date() - timedelta(days=ARCHIVE_REFRESH_DAYS))
+        try:
+            new = _archive_series(param, station, variable, name, start, until)
+        except requests.RequestException as err:
+            if not len(old):
+                raise
+            print(f"WARNING forecast archive {variable} {name}: download failed ({err}); using cached data")
+            frames.append(old)
+            continue
+        df = pd.concat([old, new]).drop_duplicates(["time_utc"], keep="last") if len(old) else new
         frames.append(df)
-        print(f"forecast archive {variable} {name}: {df['lead_1d'].notna().sum():,} hours")
+        print(f"forecast archive {variable} {name}: {df['lead_1d'].notna().sum():,} hours (fetched from {start})")
         time.sleep(1)
-    forecasts = pd.concat(frames, ignore_index=True)
-    forecasts.to_parquet(RAW / "weather_forecasts.parquet", index=False)
+    forecasts = pd.concat(frames, ignore_index=True).sort_values(["variable", "station", "time_utc"])
+    forecasts.to_parquet(path, index=False)
     return forecasts
 
 

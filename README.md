@@ -75,7 +75,7 @@ Both models work on an `asinh` scale of the robustly standardised price. It beha
 
 ## Daily live forecast
 
-[`forecast.yml`](.github/workflows/forecast.yml) runs every morning at 07:30 UTC. It refreshes the data, retrains on all history, forecasts the next day without published prices using Open-Meteo's latest weather forecast, and commits the result to [`forecasts/`](forecasts):
+[`forecast.yml`](.github/workflows/forecast.yml) runs every morning. GitHub often starts scheduled jobs hours late, so it has three start times (03:07, 05:37 and 08:17 UTC) and the first that succeeds makes the day's forecast. Downloads retry with a growing wait, and only the last ten days of the weather-forecast archive are fetched again each day. It refreshes the data, retrains on all history, forecasts the next day without published prices using Open-Meteo's latest weather forecast, and commits the result to [`forecasts/`](forecasts):
 
 - [`latest.csv`](forecasts/latest.csv): the newest forecast with its 80% interval
 - `log.csv`: every forecast made before its auction

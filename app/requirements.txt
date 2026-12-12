@@ -1,0 +1,5 @@
+# Only what the dashboard needs. Streamlit Community Cloud reads this file (next to the app) instead of the full requirements.txt in the repo root.
+pandas>=2.2
+pyarrow>=16
+plotly>=5.22
+streamlit>=1.45
